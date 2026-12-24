@@ -90,8 +90,11 @@ typedef struct {
    and requires objects are allocated. Returns NGX_ERROR otherwise. */
 static ngx_int_t ngx_http_brotli_filter_ensure_stream_initialized(
     ngx_http_request_t* r, ngx_http_brotli_ctx_t* ctx);
-/* Marks instance as closed and performs cleanup. */
+/* Marks instance as closed and performs cleanup, unless the output buffer is
+   still in use; in that case encoder is destroyed with the request pool. */
 static void ngx_http_brotli_filter_close(ngx_http_brotli_ctx_t* ctx);
+/* Request pool cleanup handler; destroys encoder. */
+static void ngx_http_brotli_filter_cleanup(void* data);
 
 static void* ngx_http_brotli_filter_alloc(void* opaque, size_t size);
 static void ngx_http_brotli_filter_free(void* opaque, void* address);
@@ -532,6 +535,7 @@ static ngx_int_t ngx_http_brotli_body_filter(ngx_http_request_t* r,
 static ngx_int_t ngx_http_brotli_filter_ensure_stream_initialized(
     ngx_http_request_t* r, ngx_http_brotli_ctx_t* ctx) {
   ngx_http_brotli_conf_t* conf;
+  ngx_pool_cleanup_t* cln;
   BROTLI_BOOL ok;
   size_t wbits;
 
@@ -551,6 +555,13 @@ static ngx_int_t ngx_http_brotli_filter_ensure_stream_initialized(
   } else {
     wbits = conf->lg_win;
   }
+
+  cln = ngx_pool_cleanup_add(r->pool, 0);
+  if (cln == NULL) {
+    return NGX_ERROR;
+  }
+  cln->handler = ngx_http_brotli_filter_cleanup;
+  cln->data = ctx;
 
   ctx->encoder = BrotliEncoderCreateInstance(
       ngx_http_brotli_filter_alloc, ngx_http_brotli_filter_free, r->pool);
@@ -598,11 +609,13 @@ static ngx_int_t ngx_http_brotli_filter_ensure_stream_initialized(
   return NGX_OK;
 }
 
+/* Encoder allocates and frees memory for every meta-block. Request pool does
+   not reuse small blocks until it is destroyed, so it can't be used here. */
 static void* ngx_http_brotli_filter_alloc(void* opaque, size_t size) {
   ngx_pool_t* pool = opaque;
   void* p;
 
-  p = ngx_palloc(pool, size);
+  p = ngx_alloc(size, pool->log);
 
 #if (NGX_DEBUG)
   ngx_log_debug2(NGX_LOG_DEBUG_HTTP, pool->log, 0, "brotli alloc: %p, size:%uz",
@@ -613,21 +626,22 @@ static void* ngx_http_brotli_filter_alloc(void* opaque, size_t size) {
 }
 
 static void ngx_http_brotli_filter_free(void* opaque, void* address) {
+#if (NGX_DEBUG)
   ngx_pool_t* pool = opaque;
 
-#if (NGX_DEBUG)
   ngx_log_debug1(NGX_LOG_DEBUG_HTTP, pool->log, 0, "brotli free: %p", address);
 #endif
 
-  ngx_pfree(pool, address);
+  ngx_free(address);
 }
 
 static void ngx_http_brotli_filter_close(ngx_http_brotli_ctx_t* ctx) {
   ctx->closed = 1;
-  if (ctx->encoder) {
-    BrotliEncoderDestroyInstance(ctx->encoder);
-    ctx->encoder = NULL;
+  if (ctx->output_busy) {
+    /* Next filters still refer to the memory owned by encoder. */
+    return;
   }
+  ngx_http_brotli_filter_cleanup(ctx);
   if (ctx->out_chain) {
     ngx_free_chain(ctx->request->pool, ctx->out_chain);
     ctx->out_chain = NULL;
@@ -635,6 +649,15 @@ static void ngx_http_brotli_filter_close(ngx_http_brotli_ctx_t* ctx) {
   if (ctx->out_buf) {
     ngx_pfree(ctx->request->pool, ctx->out_buf);
     ctx->out_buf = NULL;
+  }
+}
+
+static void ngx_http_brotli_filter_cleanup(void* data) {
+  ngx_http_brotli_ctx_t* ctx = data;
+
+  if (ctx->encoder) {
+    BrotliEncoderDestroyInstance(ctx->encoder);
+    ctx->encoder = NULL;
   }
 }
 
